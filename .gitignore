@@ -23,7 +23,7 @@ graphify-out/
 *.log
 *.tmp
 *.bak
-todo
+TODO.md
 ARCHITECTURE.md
 # Tags / cscope
 tags

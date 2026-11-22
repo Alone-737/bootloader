@@ -92,6 +92,9 @@ sudo dnf install gcc binutils nasm make qemu-system-x86
 | `ring3test` | Drop to ring 3, make syscalls, return |
 | `snake` / `doom` | Games |
 | `reboot` / `sleep <seconds>` | Power and timing |
+| `ps` | List tasks with PID, state, slot, and stack |
+| `htop` | Live task view, refreshing 10 times a second; any key quits |
+| `spawn <snake\|doom\|editor>` | Run a program as a scheduled task |
 
 Pipes and redirection: `|`, `>`, `>>`, `<`
 
@@ -107,9 +110,13 @@ through a prepared `popad`/`iretd` frame. Each PIT tick calls `sched_switch`,
 which saves the current stack pointer and loads the next ready task. Idle halts
 the CPU until the next interrupt.
 
-`proc_spawn(entry)` is available to C code but no shell command calls it yet,
-so Doom, Snake, and the editor still take over the shell instead of running as
-separate tasks. There is no `fork`, `wait`, signals, or per-process paging.
+`spawn <name>` creates a task through `proc_spawn`. The task exits when its
+function returns: `proc_exit` marks it a zombie, the next context switch frees
+the slot, and `ps` no longer lists it. `sleep <seconds>` marks the shell
+sleeping and lets idle run until the deadline passes.
+
+There is no `fork`, `wait`, signals, or per-process paging. A task that never
+returns, such as an interactive Snake game, keeps its slot until it quits.
 
 ## Networking
 

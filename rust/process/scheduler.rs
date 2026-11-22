@@ -1,4 +1,6 @@
-use super::process::{ProcessState, CURRENT, MAX_PROCS, PROCESS_TABLE, SCHED_ACTIVE};
+use super::process::{
+    timer_get_ticks, ProcessState, CURRENT, MAX_PROCS, PROCESS_TABLE, SCHED_ACTIVE,
+};
 
 /// Called from timer_handler_asm after `pushad`. Saves the old stack pointer
 /// into the current process, picks the next ready process, and returns its
@@ -10,14 +12,27 @@ pub extern "C" fn sched_switch(old_esp: usize) -> usize {
             return old_esp;
         }
 
-        if let Some(p) = PROCESS_TABLE[CURRENT].as_mut() {
+        let now = timer_get_ticks();
+        let old = CURRENT;
+
+        if let Some(p) = PROCESS_TABLE[old].as_mut() {
             p.context.esp = old_esp as u32;
             if p.state == ProcessState::Running {
                 p.state = ProcessState::Ready;
             }
         }
 
-        let mut next = CURRENT;
+        // Wake sleepers whose deadline passed. A woken task is ready, so it
+        // can be picked by the scan below on this same tick.
+        for p in PROCESS_TABLE.iter_mut() {
+            if let Some(p) = p {
+                if p.state == ProcessState::Sleeping && now >= p.wakeup_tick {
+                    p.state = ProcessState::Ready;
+                }
+            }
+        }
+
+        let mut next = old;
         let mut i = 1;
         while i <= MAX_PROCS {
             let idx = (CURRENT + i) % MAX_PROCS;
@@ -31,6 +46,15 @@ pub extern "C" fn sched_switch(old_esp: usize) -> usize {
         }
 
         CURRENT = next;
+
+        // The old task is no longer current, so a zombie's stack is safe to
+        // reclaim now.
+        if let Some(p) = &PROCESS_TABLE[old] {
+            if p.state == ProcessState::Zombie {
+                PROCESS_TABLE[old] = None;
+            }
+        }
+
         if let Some(p) = PROCESS_TABLE[next].as_mut() {
             p.state = ProcessState::Running;
             return p.context.esp as usize;

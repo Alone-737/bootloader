@@ -4,6 +4,7 @@ use super::pid::{alloc_pid, Pid};
 pub const MAX_PROCS: usize = 64;
 pub const STACK_SIZE: usize = 16384;
 
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq)]
 pub enum ProcessState {
     Ready,
@@ -20,6 +21,68 @@ pub struct Process {
     pub user_stack: usize,
     pub entry_point: usize,
     pub cr3: usize,
+    /// Timer tick at which a sleeping task becomes ready.
+    pub wakeup_tick: u32,
+}
+
+/// Snapshot passed to the C shell for the `ps` command.
+#[repr(C)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub state: u8,
+    pub slot: u32,
+    pub esp: u32,
+    pub entry: u32,
+}
+
+/// Fill `out` with one record per occupied slot. Returns the number written.
+#[no_mangle]
+pub extern "C" fn proc_list(out: *mut ProcInfo, max: u32) -> u32 {
+    let mut count = 0u32;
+    unsafe {
+        for (slot, entry) in PROCESS_TABLE.iter().enumerate() {
+            if count >= max {
+                break;
+            }
+            if let Some(p) = entry {
+                *out.add(count as usize) = ProcInfo {
+                    pid: p.pid.0,
+                    state: p.state as u8,
+                    slot: slot as u32,
+                    esp: p.context.esp,
+                    entry: p.entry_point as u32,
+                };
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+extern "C" {
+    pub(crate) fn timer_get_ticks() -> u32;
+}
+
+/// Called by the `proc_exit` assembly stub. Mark the current task a zombie so
+/// the scheduler reclaims its slot once another task is running.
+#[no_mangle]
+pub extern "C" fn proc_mark_exit() {
+    unsafe {
+        if let Some(p) = PROCESS_TABLE[CURRENT].as_mut() {
+            p.state = ProcessState::Zombie;
+        }
+    }
+}
+
+/// Called by the `proc_sleep` assembly stub with a duration in timer ticks.
+#[no_mangle]
+pub extern "C" fn proc_mark_sleep(ticks: u32) {
+    unsafe {
+        if let Some(p) = PROCESS_TABLE[CURRENT].as_mut() {
+            p.wakeup_tick = timer_get_ticks() + ticks;
+            p.state = ProcessState::Sleeping;
+        }
+    }
 }
 
 pub(crate) static mut PROCESS_TABLE: [Option<Process>; MAX_PROCS] = [const { None }; MAX_PROCS];
@@ -52,9 +115,8 @@ fn make_frame(top: usize, entry: usize) -> usize {
     }
 }
 
-fn create(entry: usize) -> Option<(usize, Pid)> {
+fn create_with_pid(entry: usize, pid: Pid) -> Option<(usize, Pid)> {
     let slot = unsafe { PROCESS_TABLE.iter().position(|p| p.is_none()) }?;
-    let pid = alloc_pid();
     let top = stack_top(slot);
     let sp = make_frame(top, entry);
 
@@ -72,9 +134,14 @@ fn create(entry: usize) -> Option<(usize, Pid)> {
             user_stack: 0,
             entry_point: entry,
             cr3: 0,
+            wakeup_tick: 0,
         });
     }
     Some((slot, pid))
+}
+
+fn create(entry: usize) -> Option<(usize, Pid)> {
+    create_with_pid(entry, alloc_pid())
 }
 
 fn idle() -> ! {
@@ -95,7 +162,7 @@ pub extern "C" fn proc_init_shell(shell_entry: usize) -> usize {
         SCHED_ACTIVE = false;
     }
 
-    let _ = create(idle as usize);
+    let _ = create_with_pid(idle as usize, Pid(0));
     let (shell_slot, _) = match create(shell_entry) {
         Some(v) => v,
         None => loop {

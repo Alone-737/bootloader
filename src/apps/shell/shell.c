@@ -14,9 +14,11 @@
 #include "elf.h"
 #include "net.h"
 #include "paging.h"
+#include "proc_api.h"
 
 extern char *strstr(const char *hay, const char *needle);
 extern int atoi(const char *s);
+extern int strcmp(const char *a, const char *b);
 
 static const char current_user[4] = "root";
 
@@ -502,7 +504,8 @@ static void cmd_help(const char *args)
     (void)args;
     vga_puts("help  clear  echo  uname  whoami  history  ls  mkdir  pwd  date\n");
     vga_puts("cat  rm  mv  cp  grep  wc  touch  snake  doom\n");
-    vga_puts("reboot  sleep  hexdump  ping  ring3test\n");
+    vga_puts("reboot  sleep  hexdump  ping  ring3test  ps  htop\n");
+    vga_puts("spawn <snake|doom|editor> creates a task\n");
     vga_puts("exec <file> run ELF   mount list mounts\n");
     vga_puts("!N to run command N from history\n");
     vga_puts("Piping & redirection: |  >  >>  <\n");
@@ -794,11 +797,112 @@ static void cmd_sleep(const char *args)
         puts("sleep: usage: sleep <seconds>\n");
         return;
     }
-    uint32_t start = timer_get_ticks();
-    uint32_t target = start + (uint32_t)seconds * (uint32_t)TIMER_FREQ;
-    while (timer_get_ticks() < target)
-        ;
+    proc_sleep((uint32_t)seconds * (uint32_t)TIMER_FREQ);
     puts("slept\n");
+}
+
+static const char *proc_state_name(uint8_t state)
+{
+    switch (state)
+    {
+    case PROC_STATE_READY:    return "READY";
+    case PROC_STATE_RUNNING:  return "RUNNING";
+    case PROC_STATE_SLEEPING: return "SLEEPING";
+    case PROC_STATE_ZOMBIE:   return "ZOMBIE";
+    default:                  return "?";
+    }
+}
+
+static void cmd_ps(const char *args)
+{
+    (void)args;
+    proc_info_t procs[16];
+    uint32_t count = proc_list(procs, 16);
+
+    vga_puts("PID STATE    SLOT  ESP        ENTRY\n");
+    for (uint32_t i = 0; i < count; i++)
+    {
+        vga_printf("%d   %s  slot=%d esp=%x entry=%x\n",
+                   procs[i].pid, proc_state_name(procs[i].state),
+                   procs[i].slot, procs[i].esp, procs[i].entry);
+    }
+}
+
+static void cmd_htop(const char *args)
+{
+    (void)args;
+    for (;;)
+    {
+        proc_info_t procs[16];
+        uint32_t count = proc_list(procs, 16);
+
+        vga_clear();
+        vga_set_cursor(0, 0);
+        vga_puts("Abyss htop - any key to quit\n\n");
+        vga_puts("PID STATE    ESP     ENTRY\n");
+        for (uint32_t i = 0; i < count; i++)
+        {
+            vga_printf("%d   %s  %x  %x\n", procs[i].pid,
+                       proc_state_name(procs[i].state),
+                       procs[i].esp, procs[i].entry);
+        }
+        vga_printf("\nticks=%d tasks=%d\n", timer_get_ticks(), count);
+
+        /* Refresh about 10 times a second. Any key press leaves the view;
+         * release codes have bit 7 set and are ignored. */
+        uint32_t start = timer_get_ticks();
+        int done = 0;
+        while (timer_get_ticks() - start < 10)
+        {
+            if (keyboard_data_available())
+            {
+                unsigned char sc = keyboard_read_raw();
+                if (!(sc & 0x80))
+                {
+                    done = 1;
+                    break;
+                }
+            }
+        }
+        if (done)
+            break;
+    }
+
+    vga_clear();
+    vga_set_cursor(0, 0);
+}
+
+/* A spawned task exits when its function returns. Running the same functions
+ * from the shell commands must not exit PID 1, hence separate entry points. */
+static void snake_task(void)  { snake_run();  proc_exit(); }
+static void doom_task(void)   { doom_run();   proc_exit(); }
+static void editor_task(void) { editor_run(); proc_exit(); }
+
+static void cmd_spawn(const char *args)
+{
+    char name[64];
+    char extra[64];
+    for (int i = 0; i < 64; i++) extra[i] = 0;
+    parse_args(args, name, extra);
+
+    uint32_t entry = 0;
+    if (!strcmp(name, "snake"))
+        entry = (uint32_t)snake_task;
+    else if (!strcmp(name, "doom"))
+        entry = (uint32_t)doom_task;
+    else if (!strcmp(name, "editor"))
+        entry = (uint32_t)editor_task;
+    else
+    {
+        puts("spawn: unknown task (snake, doom, editor)\n");
+        return;
+    }
+
+    uint32_t pid = proc_spawn(entry);
+    if (pid == 0)
+        puts("spawn: no free slot\n");
+    else
+        vga_printf("spawn: PID %d\n", pid);
 }
 
 static void cmd_hexdump(const char *args)
@@ -921,6 +1025,9 @@ static const struct {
     {"mkdir",      cmd_mkdir},
     {"reboot",     cmd_reboot},
     {"sleep",      cmd_sleep},
+    {"ps",         cmd_ps},
+    {"htop",       cmd_htop},
+    {"spawn",      cmd_spawn},
     {"hexdump",    cmd_hexdump},
     {"ping",       cmd_ping},
     {"edit",       cmd_edit},
