@@ -24,8 +24,9 @@ pub extern "C" fn sched_switch(old_esp: usize) -> usize {
 
         // Wake sleepers whose deadline passed. A woken task is ready, so it
         // can be picked by the scan below on this same tick.
-        for p in PROCESS_TABLE.iter_mut() {
-            if let Some(p) = p {
+        let table = core::ptr::addr_of_mut!(PROCESS_TABLE);
+        for slot in 0..MAX_PROCS {
+            if let Some(p) = (*table)[slot].as_mut() {
                 if p.state == ProcessState::Sleeping && now >= p.wakeup_tick {
                     p.state = ProcessState::Ready;
                 }

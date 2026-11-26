@@ -92,7 +92,7 @@ sudo dnf install gcc binutils nasm make qemu-system-x86
 | `ring3test` | Drop to ring 3, make syscalls, return |
 | `snake` / `doom` | Games |
 | `reboot` / `sleep <seconds>` | Power and timing |
-| `ps` | List tasks with PID, state, slot, and stack |
+| `ps` / `ps <pid>` | List all tasks or look up one PID |
 | `htop` | Live task view, refreshing 10 times a second; any key quits |
 | `spawn <snake\|doom\|editor>` | Run a program as a scheduled task |
 

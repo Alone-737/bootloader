@@ -35,28 +35,57 @@ pub struct ProcInfo {
     pub entry: u32,
 }
 
+fn snapshot(slot: usize, p: &Process) -> ProcInfo {
+    ProcInfo {
+        pid: p.pid.0,
+        state: p.state as u8,
+        slot: slot as u32,
+        esp: p.context.esp,
+        entry: p.entry_point as u32,
+    }
+}
+
 /// Fill `out` with one record per occupied slot. Returns the number written.
 #[no_mangle]
 pub extern "C" fn proc_list(out: *mut ProcInfo, max: u32) -> u32 {
     let mut count = 0u32;
     unsafe {
-        for (slot, entry) in PROCESS_TABLE.iter().enumerate() {
+        let table = core::ptr::addr_of!(PROCESS_TABLE);
+        for slot in 0..MAX_PROCS {
             if count >= max {
                 break;
             }
-            if let Some(p) = entry {
-                *out.add(count as usize) = ProcInfo {
-                    pid: p.pid.0,
-                    state: p.state as u8,
-                    slot: slot as u32,
-                    esp: p.context.esp,
-                    entry: p.entry_point as u32,
-                };
+            if let Some(p) = (*table)[slot].as_ref() {
+                *out.add(count as usize) = snapshot(slot, p);
                 count += 1;
             }
         }
     }
     count
+}
+
+/// Look up a task by PID and fill `out`. Returns 1 if found, 0 otherwise.
+/// Zombie slots still match until the scheduler reclaims them.
+#[no_mangle]
+pub extern "C" fn proc_find(pid: u32, out: *mut ProcInfo) -> u32 {
+    unsafe {
+        let table = core::ptr::addr_of!(PROCESS_TABLE);
+        for slot in 0..MAX_PROCS {
+            if let Some(p) = (*table)[slot].as_ref() {
+                if p.pid.0 == pid {
+                    *out = snapshot(slot, p);
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// PID of the currently running task.
+#[no_mangle]
+pub extern "C" fn proc_current_pid() -> u32 {
+    unsafe { PROCESS_TABLE[CURRENT].as_ref().map_or(0, |p| p.pid.0) }
 }
 
 extern "C" {
@@ -92,7 +121,7 @@ pub(crate) static mut SCHED_ACTIVE: bool = false;
 static mut STACKS: [u8; MAX_PROCS * STACK_SIZE] = [0; MAX_PROCS * STACK_SIZE];
 
 fn stack_top(slot: usize) -> usize {
-    unsafe { STACKS.as_ptr().add((slot + 1) * STACK_SIZE) as usize }
+    unsafe { core::ptr::addr_of!(STACKS).cast::<u8>().add((slot + 1) * STACK_SIZE) as usize }
 }
 
 /// Build the frame `popad; iretd` expects for a task that has never run.
@@ -116,7 +145,10 @@ fn make_frame(top: usize, entry: usize) -> usize {
 }
 
 fn create_with_pid(entry: usize, pid: Pid) -> Option<(usize, Pid)> {
-    let slot = unsafe { PROCESS_TABLE.iter().position(|p| p.is_none()) }?;
+    let slot = unsafe {
+        let table = core::ptr::addr_of!(PROCESS_TABLE);
+        (*table).iter().position(|p| p.is_none())?
+    };
     let top = stack_top(slot);
     let sp = make_frame(top, entry);
 
@@ -155,14 +187,15 @@ fn idle() -> ! {
 #[no_mangle]
 pub extern "C" fn proc_init_shell(shell_entry: usize) -> usize {
     unsafe {
-        for slot in PROCESS_TABLE.iter_mut() {
-            *slot = None;
+        let table = core::ptr::addr_of_mut!(PROCESS_TABLE);
+        for slot in 0..MAX_PROCS {
+            (*table)[slot] = None;
         }
         CURRENT = 0;
         SCHED_ACTIVE = false;
     }
 
-    let _ = create_with_pid(idle as usize, Pid(0));
+    let _ = create_with_pid(idle as *const () as usize, Pid(0));
     let (shell_slot, _) = match create(shell_entry) {
         Some(v) => v,
         None => loop {

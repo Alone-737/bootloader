@@ -18,6 +18,8 @@ typedef struct proc_info {
 #define PROC_STATE_ZOMBIE 3
 
 uint32_t proc_list(proc_info_t *out, uint32_t max);
+uint32_t proc_find(uint32_t pid, proc_info_t *out);
+uint32_t proc_current_pid(void);
 uint32_t proc_spawn(uint32_t entry);
 void proc_exit(void);
 void proc_sleep(uint32_t ticks);

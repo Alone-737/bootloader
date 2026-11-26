@@ -815,11 +815,31 @@ static const char *proc_state_name(uint8_t state)
 
 static void cmd_ps(const char *args)
 {
-    (void)args;
+    char a1[64], a2[64], *arg = a1;
     proc_info_t procs[16];
-    uint32_t count = proc_list(procs, 16);
+    uint32_t count;
 
-    vga_puts("PID STATE    SLOT  ESP        ENTRY\n");
+    parse_args(args, a1, a2);
+    while (*arg == ' ')
+        arg++;
+
+    if (*arg)
+    {
+        uint32_t pid = (uint32_t)atoi(arg);
+        if (!proc_find(pid, procs))
+        {
+            vga_printf("ps: no task with pid %d\n", pid);
+            return;
+        }
+        count = 1;
+    }
+    else
+    {
+        count = proc_list(procs, 16);
+    }
+
+    vga_printf("PID STATE    SLOT  ESP        ENTRY (current=%d)\n",
+               proc_current_pid());
     for (uint32_t i = 0; i < count; i++)
     {
         vga_printf("%d   %s  slot=%d esp=%x entry=%x\n",
@@ -846,7 +866,8 @@ static void cmd_htop(const char *args)
                        proc_state_name(procs[i].state),
                        procs[i].esp, procs[i].entry);
         }
-        vga_printf("\nticks=%d tasks=%d\n", timer_get_ticks(), count);
+        vga_printf("\nticks=%d tasks=%d current=%d\n",
+                   timer_get_ticks(), count, proc_current_pid());
 
         /* Refresh about 10 times a second. Any key press leaves the view;
          * release codes have bit 7 set and are ignored. */
