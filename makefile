@@ -10,6 +10,7 @@ directories:
 DOOM_OBJS = ./build/doom.o
 
 FILES = ./build/kernel.asm.o ./build/interrupts.o ./build/switch.o ./build/kernel.o ./build/errors.o \
+	./build/kpanic_str.o \
 	./build/vga.o ./build/vga13h.o ./build/idt.o ./build/gdt.o ./build/exceptions.o \
 	./build/pmm.o ./build/paging.o ./build/kheap.o \
 	./build/shell.o ./build/history.o ./build/keyboard.o ./build/timer.o \
@@ -59,6 +60,9 @@ all: directories ./bin/os.bin
 
 ./build/errors.o: ./src/kernel/errors.c ./src/include/errors.h
 	gcc $(FLAGS) -std=gnu99 -c ./src/kernel/errors.c -o ./build/errors.o
+
+./build/kpanic_str.o: ./src/kernel/kpanic_str.c ./src/include/errors.h ./src/include/proc_api.h
+	gcc $(FLAGS) -std=gnu99 -c ./src/kernel/kpanic_str.c -o ./build/kpanic_str.o
 
 ./build/vga.o: ./src/drivers/video/text/vga.c ./src/drivers/video/text/vga.h
 	gcc $(FLAGS) -std=gnu99 -c ./src/drivers/video/text/vga.c -o ./build/vga.o

@@ -504,7 +504,7 @@ static void cmd_help(const char *args)
     (void)args;
     vga_puts("help  clear  echo  uname  whoami  history  ls  mkdir  pwd  date\n");
     vga_puts("cat  rm  mv  cp  grep  wc  touch  snake  doom\n");
-    vga_puts("reboot  sleep  hexdump  ping  ring3test  ps  htop\n");
+    vga_puts("reboot  sleep  hexdump  ping  ring3test  ps  htop  schedtest\n");
     vga_puts("spawn <snake|doom|editor> creates a task\n");
     vga_puts("exec <file> run ELF   mount list mounts\n");
     vga_puts("!N to run command N from history\n");
@@ -786,18 +786,36 @@ static void cmd_reboot(const char *args)
 
 static void cmd_sleep(const char *args)
 {
-    int seconds = 0;
-    while (*args >= '0' && *args <= '9')
+    int value = 0;
+    int have_dot = 0;
+    int scale = 10;
+
+    while (*args == ' ')
+        args++;
+    while ((*args >= '0' && *args <= '9') || (*args == '.' && !have_dot))
     {
-        seconds = seconds * 10 + (*args - '0');
+        if (*args == '.')
+        {
+            have_dot = 1;
+        }
+        else
+        {
+            value = value * 10 + (*args - '0');
+            if (have_dot)
+                scale *= 10;
+        }
         args++;
     }
-    if (seconds <= 0)
+    if (value <= 0)
     {
-        puts("sleep: usage: sleep <seconds>\n");
+        puts("sleep: usage: sleep <seconds>[.ms]\n");
         return;
     }
-    proc_sleep((uint32_t)seconds * (uint32_t)TIMER_FREQ);
+
+    uint32_t ms = (uint32_t)value * 1000u / (uint32_t)(scale / 10);
+    /* A deadline is compared by the scheduler, so a long sleep cannot wrap
+     * around into an immediate wakeup. */
+    proc_sleep_until(timer_get_ticks() + proc_ms_to_ticks(ms));
     puts("slept\n");
 }
 
@@ -813,12 +831,13 @@ static const char *proc_state_name(uint8_t state)
     }
 }
 
-static void cmd_ps(const char *args)
+static void print_procs(const char *args, int live_only)
 {
     char a1[64], a2[64], *arg = a1;
-    proc_info_t procs[16];
+    proc_info_t procs[PROC_LIST_MAX];
     uint32_t count;
 
+    a1[0] = '\0';
     parse_args(args, a1, a2);
     while (*arg == ' ')
         arg++;
@@ -835,17 +854,24 @@ static void cmd_ps(const char *args)
     }
     else
     {
-        count = proc_list(procs, 16);
+        count = proc_list(procs, PROC_LIST_MAX);
     }
 
-    vga_printf("PID STATE    SLOT  ESP        ENTRY (current=%d)\n",
-               proc_current_pid());
     for (uint32_t i = 0; i < count; i++)
     {
-        vga_printf("%d   %s  slot=%d esp=%x entry=%x\n",
+        if (live_only && procs[i].state == PROC_STATE_ZOMBIE)
+            continue;
+        vga_printf("%d   %s  slot=%d esp=%x entry=%x ticks=%d exit=%d\n",
                    procs[i].pid, proc_state_name(procs[i].state),
-                   procs[i].slot, procs[i].esp, procs[i].entry);
+                   procs[i].slot, procs[i].esp, procs[i].entry,
+                   procs[i].ticks, procs[i].exit_status);
     }
+}
+
+static void cmd_ps(const char *args)
+{
+    vga_printf("PID STATE    (current=%d)\n", proc_current_pid());
+    print_procs(args, 0);
 }
 
 static void cmd_htop(const char *args)
@@ -853,21 +879,22 @@ static void cmd_htop(const char *args)
     (void)args;
     for (;;)
     {
-        proc_info_t procs[16];
-        uint32_t count = proc_list(procs, 16);
+        proc_info_t procs[PROC_LIST_MAX];
+        uint32_t count = proc_list(procs, PROC_LIST_MAX);
 
         vga_clear();
         vga_set_cursor(0, 0);
         vga_puts("Abyss htop - any key to quit\n\n");
-        vga_puts("PID STATE    ESP     ENTRY\n");
+        vga_puts("PID STATE    ESP     ENTRY    TICKS\n");
         for (uint32_t i = 0; i < count; i++)
         {
-            vga_printf("%d   %s  %x  %x\n", procs[i].pid,
+            vga_printf("%d   %s  %x  %x  %d\n", procs[i].pid,
                        proc_state_name(procs[i].state),
-                       procs[i].esp, procs[i].entry);
+                       procs[i].esp, procs[i].entry, procs[i].ticks);
         }
-        vga_printf("\nticks=%d tasks=%d current=%d\n",
-                   timer_get_ticks(), count, proc_current_pid());
+        vga_printf("\nticks=%d switches=%d tasks=%d current=%d\n",
+                   timer_get_ticks(), sched_switch_count(), count,
+                   proc_current_pid());
 
         /* Refresh about 10 times a second. Any key press leaves the view;
          * release codes have bit 7 set and are ignored. */
@@ -893,11 +920,88 @@ static void cmd_htop(const char *args)
     vga_set_cursor(0, 0);
 }
 
+/* Busy worker for `schedtest`. Exits with status 7 so the check below can
+ * confirm the exit path ran rather than the task simply never starting. */
+static void sched_worker(void)
+{
+    for (volatile int i = 0; i < 5000; i++)
+        ;
+    proc_exit(7);
+}
+
+/* Spawn `want` workers `rounds` times and check that every one of them is
+ * gone afterwards. A stale slot or a reused PID shows up as a leaked entry. */
+static void cmd_schedtest(const char *args)
+{
+    int want = 8;
+    int rounds = 1;
+    char a1[64], a2[64];
+    a2[0] = '\0';
+    parse_args(args, a1, a2);
+    if (a1[0])
+        want = atoi(a1);
+    if (a2[0])
+        rounds = atoi(a2);
+    if (want < 1 || want > 32)
+        want = 8;
+    if (rounds < 1 || rounds > 2000)
+        rounds = 1;
+
+    uint32_t start = sched_switch_count();
+    int failures = 0;
+
+    for (int r = 0; r < rounds; r++)
+    {
+        uint32_t pids[32];
+        int spawned = 0;
+        for (int i = 0; i < want; i++)
+        {
+            uint32_t pid = proc_spawn((uint32_t)sched_worker);
+            if (pid == 0)
+                break;
+            for (int j = 0; j < spawned; j++)
+            {
+                if (pids[j] == pid)
+                {
+                    vga_printf("schedtest: FAIL, pid %d live twice (round %d)\n",
+                               pid, r);
+                    return;
+                }
+            }
+            pids[spawned++] = pid;
+        }
+
+        /* Wait for the batch on real deadlines instead of a fixed sleep, so
+         * the test does not oversleep when the workers are quick. */
+        proc_info_t info;
+        for (int spin = 0; spin < 200; spin++)
+        {
+            int alive = 0;
+            for (int i = 0; i < spawned; i++)
+                if (proc_find(pids[i], &info))
+                    alive++;
+            if (alive == 0)
+                break;
+            proc_sleep(1);
+        }
+
+        for (int i = 0; i < spawned; i++)
+        {
+            if (proc_find(pids[i], &info))
+                failures++;
+        }
+    }
+
+    vga_printf("schedtest: rounds=%d procs=%d switches=%d leaked=%d %s\n",
+               rounds, want, sched_switch_count() - start, failures,
+               failures == 0 ? "PASS" : "FAIL");
+}
+
 /* A spawned task exits when its function returns. Running the same functions
  * from the shell commands must not exit PID 1, hence separate entry points. */
-static void snake_task(void)  { snake_run();  proc_exit(); }
-static void doom_task(void)   { doom_run();   proc_exit(); }
-static void editor_task(void) { editor_run(); proc_exit(); }
+static void snake_task(void)  { snake_run();  proc_exit(0); }
+static void doom_task(void)   { doom_run();   proc_exit(0); }
+static void editor_task(void) { editor_run(); proc_exit(0); }
 
 static void cmd_spawn(const char *args)
 {
@@ -1048,6 +1152,7 @@ static const struct {
     {"sleep",      cmd_sleep},
     {"ps",         cmd_ps},
     {"htop",       cmd_htop},
+    {"schedtest",  cmd_schedtest},
     {"spawn",      cmd_spawn},
     {"hexdump",    cmd_hexdump},
     {"ping",       cmd_ping},

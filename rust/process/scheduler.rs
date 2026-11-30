@@ -1,16 +1,21 @@
 use super::process::{
-    timer_get_ticks, ProcessState, CURRENT, MAX_PROCS, PROCESS_TABLE, SCHED_ACTIVE,
+    kpanic, stack_intact, ProcessState, CURRENT, MAX_PROCS, PROCESS_TABLE, SCHED_ACTIVE,
 };
 
-/// Called from timer_handler_asm after `pushad`. Saves the old stack pointer
-/// into the current process, picks the next ready process, and returns its
-/// saved stack pointer. The caller loads it, then `popad; iretd`.
+/// Total context switches since boot, shown by `htop`.
+static mut SWITCHES: u32 = 0;
+
+/// Called from timer_handler_asm after `pushad`, or from the `proc_exit` /
+/// `proc_sleep` stubs. Every caller runs with interrupts off and leaves
+/// through `popad; iretd`, which restores the new task's flags.
 #[no_mangle]
 pub extern "C" fn sched_switch(old_esp: usize) -> usize {
     unsafe {
         if !SCHED_ACTIVE {
             return old_esp;
         }
+
+        SWITCHES = SWITCHES.wrapping_add(1);
 
         let now = timer_get_ticks();
         let old = CURRENT;
@@ -22,12 +27,23 @@ pub extern "C" fn sched_switch(old_esp: usize) -> usize {
             }
         }
 
-        // Wake sleepers whose deadline passed. A woken task is ready, so it
-        // can be picked by the scan below on this same tick.
+        // Reclaim a zombie slot now that it is not the running task. The
+        // stack is idle from here until a new task takes the slot, and
+        // create_with_pid clears it before reuse.
+        if let Some(p) = PROCESS_TABLE[old].as_ref() {
+            if p.state == ProcessState::Zombie {
+                PROCESS_TABLE[old] = None;
+            }
+        }
+
+        // Wake sleepers whose deadline passed. Wrapping compare keeps a
+        // 32-bit tick counter correct when it rolls over.
         let table = core::ptr::addr_of_mut!(PROCESS_TABLE);
         for slot in 0..MAX_PROCS {
             if let Some(p) = (*table)[slot].as_mut() {
-                if p.state == ProcessState::Sleeping && now >= p.wakeup_tick {
+                if p.state == ProcessState::Sleeping
+                    && now.wrapping_sub(p.wakeup_tick) < 0x8000_0000
+                {
                     p.state = ProcessState::Ready;
                 }
             }
@@ -46,20 +62,26 @@ pub extern "C" fn sched_switch(old_esp: usize) -> usize {
             i += 1;
         }
 
-        CURRENT = next;
-
-        // The old task is no longer current, so a zombie's stack is safe to
-        // reclaim now.
-        if let Some(p) = &PROCESS_TABLE[old] {
-            if p.state == ProcessState::Zombie {
-                PROCESS_TABLE[old] = None;
-            }
+        if !stack_intact(next) {
+            kpanic(b"kernel stack guard overwritten\0");
         }
+
+        CURRENT = next;
 
         if let Some(p) = PROCESS_TABLE[next].as_mut() {
             p.state = ProcessState::Running;
+            p.cpu_ticks = p.cpu_ticks.wrapping_add(1);
             return p.context.esp as usize;
         }
         old_esp
     }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_switch_count() -> u32 {
+    unsafe { SWITCHES }
+}
+
+extern "C" {
+    fn timer_get_ticks() -> u32;
 }
