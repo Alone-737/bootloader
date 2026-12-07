@@ -8,6 +8,7 @@ typedef struct
 } __attribute__((packed)) page_directory_t;
 
 extern char _bss_end;
+static uint32_t kernel_cr3 = 0;
 
 void paging_init(void)
 {
@@ -35,10 +36,16 @@ void paging_init(void)
     for (uint32_t a = USER_BASE; a < USER_LIMIT; a += PAGE_SIZE)
         pmm_mark_used((void *)a);
 
+    kernel_cr3 = (uint32_t)pd;
     __asm__ volatile("mov %0, %%cr3" : : "r"(pd));
 
     uint32_t cr0;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
     cr0 |= 0x80000000;
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0));
+}
+
+uint32_t paging_get_kernel_cr3(void)
+{
+    return kernel_cr3;
 }

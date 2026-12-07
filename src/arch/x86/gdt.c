@@ -44,3 +44,8 @@ void gdt_init(void)
     gdt_flush((uint32_t)&gp);
     tss_flush();
 }
+
+void tss_set_stack(uint32_t esp0)
+{
+    tss.esp0 = esp0;
+}

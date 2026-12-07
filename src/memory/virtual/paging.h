@@ -13,5 +13,6 @@
 #define USER_LIMIT (USER_BASE + 0x400000u)
 
 void paging_init(void);
+uint32_t paging_get_kernel_cr3(void);
 
 #endif

@@ -1,5 +1,6 @@
 use super::process::{
-    kpanic, stack_intact, ProcessState, CURRENT, MAX_PROCS, PROCESS_TABLE, SCHED_ACTIVE,
+    kpanic, read_cr3, stack_intact, tss_set_stack, write_cr3, ProcessState, CURRENT, MAX_PROCS,
+    PROCESS_TABLE, SCHED_ACTIVE,
 };
 
 /// Total context switches since boot, shown by `htop`.
@@ -71,6 +72,10 @@ pub extern "C" fn sched_switch(old_esp: usize) -> usize {
         if let Some(p) = PROCESS_TABLE[next].as_mut() {
             p.state = ProcessState::Running;
             p.cpu_ticks = p.cpu_ticks.wrapping_add(1);
+            tss_set_stack(p.kernel_stack as u32);
+            if p.cr3 != 0 && p.cr3 != read_cr3() {
+                write_cr3(p.cr3);
+            }
             return p.context.esp as usize;
         }
         old_esp

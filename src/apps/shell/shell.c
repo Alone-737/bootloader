@@ -172,21 +172,41 @@ static void cmd_cat(const char *args)
         puts("cat: missing operand\n");
         return;
     }
-    if (!fs_exists(fname))
+    struct dentry *dent = vfs_lookup_path(NULL, fname);
+    if (!dent)
     {
         puts("cat: ");
         puts(fname);
-        puts(": No such file\n");
+        puts(": ");
+        puts(vfs_strerror(VFS_ENOENT));
+        putc('\n');
         return;
     }
     char buf[FS_SIZE + 1];
-    int n = fs_read(fname, buf, FS_SIZE);
-    if (n > 0)
+    uint32_t offset = 0;
+    char last = '\n';
+    for (;;)
     {
+        int n = vfs_read_at(dent->inode, offset, buf, FS_SIZE);
+        if (n < 0)
+        {
+            puts("cat: ");
+            puts(fname);
+            puts(": ");
+            puts(vfs_strerror(n));
+            putc('\n');
+            return;
+        }
+        if (n == 0)
+            break;
         buf[n] = '\0';
         puts(buf);
+        last = buf[n - 1];
+        offset += (uint32_t)n;
+        if (n < FS_SIZE || dent->inode->ops != NULL)
+            break;
     }
-    if (n > 0 && buf[n - 1] != '\n')
+    if (offset > 0 && last != '\n')
         putc('\n');
 }
 
@@ -202,12 +222,21 @@ static void cmd_rm(const char *args)
         puts("rm: missing operand\n");
         return;
     }
-    if (fs_delete(fname) == 0)
+    int rc = fs_delete(fname);
+    if (rc == 0)
+    {
         puts("rm: removed '");
+        puts(fname);
+        puts("'\n");
+    }
     else
+    {
         puts("rm: cannot remove '");
-    puts(fname);
-    puts("'\n");
+        puts(fname);
+        puts("': ");
+        puts(vfs_strerror(rc));
+        putc('\n');
+    }
 }
 
 static void cmd_mv(const char *args)
@@ -219,14 +248,8 @@ static void cmd_mv(const char *args)
         puts("mv: missing operand\n");
         return;
     }
-    if (!fs_exists(src))
-    {
-        puts("mv: ");
-        puts(src);
-        puts(": No such file\n");
-        return;
-    }
-    if (fs_rename(src, dst) == 0)
+    int rc = fs_rename(src, dst);
+    if (rc == 0)
     {
         puts("mv: renamed '");
         puts(src);
@@ -236,9 +259,11 @@ static void cmd_mv(const char *args)
     }
     else
     {
-        puts("mv: error renaming '");
+        puts("mv: ");
         puts(src);
-        puts("'\n");
+        puts(": ");
+        puts(vfs_strerror(rc));
+        putc('\n');
     }
 }
 
@@ -251,14 +276,8 @@ static void cmd_cp(const char *args)
         puts("cp: missing operand\n");
         return;
     }
-    if (!fs_exists(src))
-    {
-        puts("cp: ");
-        puts(src);
-        puts(": No such file\n");
-        return;
-    }
-    if (fs_copy(src, dst) == 0)
+    int rc = fs_copy(src, dst);
+    if (rc == 0)
     {
         puts("cp: '");
         puts(src);
@@ -268,9 +287,11 @@ static void cmd_cp(const char *args)
     }
     else
     {
-        puts("cp: error copying '");
+        puts("cp: ");
         puts(src);
-        puts("'\n");
+        puts(": ");
+        puts(vfs_strerror(rc));
+        putc('\n');
     }
 }
 
@@ -592,6 +613,93 @@ static void cmd_ring3test(const char *args)
     run_user(USER_BASE);
 }
 
+/* Load an ELF32 binary from VFS and spawn it as a Ring 3 task.
+ * Returns the new PID (> 0) or 0 on error. */
+static uint32_t spawn_elf_task(const char *fname, const char *cmd_name)
+{
+    struct dentry *dent = vfs_lookup_path(NULL, fname);
+    if (!dent)
+    {
+        puts(cmd_name);
+        puts(": ");
+        puts(fname);
+        puts(": ");
+        puts(vfs_strerror(VFS_ENOENT));
+        putc('\n');
+        return 0;
+    }
+    if (dent->inode->type != INODE_FILE)
+    {
+        puts(cmd_name);
+        puts(": ");
+        puts(fname);
+        puts(": ");
+        puts(vfs_strerror(VFS_EISDIR));
+        putc('\n');
+        return 0;
+    }
+
+    uint32_t size = dent->inode->size;
+    if (size == 0)
+    {
+        puts(cmd_name);
+        puts(": not an ELF file\n");
+        return 0;
+    }
+    if (size > USER_LIMIT - USER_BASE)
+    {
+        puts(cmd_name);
+        puts(": image too large\n");
+        return 0;
+    }
+
+    char *buf = (char *)kmalloc(size);
+    if (!buf)
+    {
+        puts(cmd_name);
+        puts(": out of memory\n");
+        return 0;
+    }
+
+    uint32_t total = 0;
+    while (total < size)
+    {
+        int n = vfs_read_at(dent->inode, total, buf + total, size - total);
+        if (n < 0)
+        {
+            puts(cmd_name);
+            puts(": ");
+            puts(fname);
+            puts(": ");
+            puts(vfs_strerror(n));
+            putc('\n');
+            kfree(buf);
+            return 0;
+        }
+        if (n == 0)
+            break;
+        total += (uint32_t)n;
+    }
+
+    uint32_t entry;
+    if (total != size || elf_load(buf, size, &entry) != 0)
+    {
+        puts(cmd_name);
+        puts(": not an ELF file\n");
+        kfree(buf);
+        return 0;
+    }
+    kfree(buf);
+
+    uint32_t pid = proc_spawn_user(entry, USER_LIMIT, 0);
+    if (pid == 0)
+    {
+        puts(cmd_name);
+        puts(": no free task slot\n");
+    }
+    return pid;
+}
+
 static void cmd_exec(const char *args)
 {
     char fname[64];
@@ -604,45 +712,13 @@ static void cmd_exec(const char *args)
         return;
     }
 
-    struct dentry *dent = vfs_lookup_path(NULL, fname);
-    if (!dent || dent->inode->type != INODE_FILE)
-    {
-        puts("exec: ");
-        puts(fname);
-        puts(": No such file\n");
+    uint32_t pid = spawn_elf_task(fname, "exec");
+    if (pid == 0)
         return;
-    }
 
-    uint32_t size = dent->inode->size;
-    if (size == 0)
-    {
-        puts("exec: not an ELF file\n");
-        return;
-    }
-    if (size > USER_LIMIT - USER_BASE)
-    {
-        puts("exec: image too large\n");
-        return;
-    }
-
-    char *buf = (char *)kmalloc(size);
-    if (!buf)
-    {
-        puts("exec: out of memory\n");
-        return;
-    }
-    vfs_read(dent->inode, buf, size);
-
-    uint32_t entry;
-    if (elf_load(buf, size, &entry) != 0)
-    {
-        puts("exec: not an ELF file\n");
-        kfree(buf);
-        return;
-    }
-    kfree(buf);
-
-    run_user(entry);
+    proc_info_t info;
+    while (proc_find(pid, &info) && info.state != PROC_STATE_ZOMBIE)
+        proc_yield();
 }
 
 static void cmd_mount(const char *args)
@@ -861,10 +937,10 @@ static void print_procs(const char *args, int live_only)
     {
         if (live_only && procs[i].state == PROC_STATE_ZOMBIE)
             continue;
-        vga_printf("%d   %s  slot=%d esp=%x entry=%x ticks=%d exit=%d\n",
+        vga_printf("%d   %s  slot=%d esp=%x entry=%x cr3=%x ticks=%d exit=%d\n",
                    procs[i].pid, proc_state_name(procs[i].state),
                    procs[i].slot, procs[i].esp, procs[i].entry,
-                   procs[i].ticks, procs[i].exit_status);
+                   procs[i].cr3, procs[i].ticks, procs[i].exit_status);
     }
 }
 
@@ -1002,6 +1078,11 @@ static void cmd_schedtest(const char *args)
 static void snake_task(void)  { snake_run();  proc_exit(0); }
 static void doom_task(void)   { doom_run();   proc_exit(0); }
 static void editor_task(void) { editor_run(); proc_exit(0); }
+static void bg_worker_task(void)
+{
+    proc_sleep(proc_ms_to_ticks(3000));
+    proc_exit(0);
+}
 
 static void cmd_spawn(const char *args)
 {
@@ -1009,21 +1090,29 @@ static void cmd_spawn(const char *args)
     char extra[64];
     for (int i = 0; i < 64; i++) extra[i] = 0;
     parse_args(args, name, extra);
-
-    uint32_t entry = 0;
-    if (!strcmp(name, "snake"))
-        entry = (uint32_t)snake_task;
-    else if (!strcmp(name, "doom"))
-        entry = (uint32_t)doom_task;
-    else if (!strcmp(name, "editor"))
-        entry = (uint32_t)editor_task;
-    else
+    if (name[0] == '\0')
     {
-        puts("spawn: unknown task (snake, doom, editor)\n");
+        puts("spawn: usage: spawn <snake|doom|editor|worker|elf_file>\n");
         return;
     }
 
-    uint32_t pid = proc_spawn(entry);
+    uint32_t pid = 0;
+    if (!strcmp(name, "snake"))
+        pid = proc_spawn((uint32_t)snake_task);
+    else if (!strcmp(name, "doom"))
+        pid = proc_spawn((uint32_t)doom_task);
+    else if (!strcmp(name, "editor"))
+        pid = proc_spawn((uint32_t)editor_task);
+    else if (!strcmp(name, "worker"))
+        pid = proc_spawn((uint32_t)bg_worker_task);
+    else
+    {
+        pid = spawn_elf_task(name, "spawn");
+        if (pid != 0)
+            vga_printf("spawn: PID %d\n", pid);
+        return;
+    }
+
     if (pid == 0)
         puts("spawn: no free slot\n");
     else
@@ -1041,16 +1130,18 @@ static void cmd_hexdump(const char *args)
         puts("hexdump: missing operand\n");
         return;
     }
-    if (!fs_exists(fname))
+    char buf[FS_SIZE + 1];
+    int n = fs_read(fname, buf, FS_SIZE);
+    if (n < 0)
     {
         puts("hexdump: ");
         puts(fname);
-        puts(": No such file\n");
+        puts(": ");
+        puts(vfs_strerror(n));
+        putc('\n');
         return;
     }
-    char buf[FS_SIZE + 1];
-    int n = fs_read(fname, buf, FS_SIZE);
-    if (n <= 0)
+    if (n == 0)
     {
         puts("hexdump: empty file\n");
         return;

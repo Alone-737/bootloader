@@ -56,9 +56,30 @@ EXCEPTION_NOERR 29
 EXCEPTION_NOERR 30
 EXCEPTION_NOERR 31
 
+%macro SET_KERNEL_SEGMENTS 0
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+%endmacro
+
+%macro RESTORE_SEGMENTS_AND_IRET 0
+    mov ax, 0x10
+    test dword [esp + 36], 3
+    jz %%ring0
+    mov ax, 0x23
+%%ring0:
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    popad
+    iretd
+%endmacro
+
 exception_common_stub:
     pushad
     cld
+    SET_KERNEL_SEGMENTS
     
     push dword [esp + 36]  ; error code
     push dword [esp + 36]  ; exception number
@@ -74,11 +95,11 @@ extern keyboard_handler
 keyboard_handler_asm:
     pushad
     cld
+    SET_KERNEL_SEGMENTS
     call keyboard_handler
     mov al, 0x20
     out 0x20, al
-    popad
-    iretd
+    RESTORE_SEGMENTS_AND_IRET
 
 global timer_handler_asm
 extern timer_handler
@@ -86,6 +107,7 @@ extern sched_switch
 timer_handler_asm:
     pushad
     cld
+    SET_KERNEL_SEGMENTS
     call timer_handler
     mov al, 0x20
     out 0x20, al
@@ -97,8 +119,7 @@ timer_handler_asm:
     push eax
     call sched_switch
     mov esp, eax
-    popad
-    iretd
+    RESTORE_SEGMENTS_AND_IRET
 
 global gdt_flush
 gdt_flush:
@@ -127,11 +148,11 @@ global syscall_handler_asm
 syscall_handler_asm:
     pushad
     cld
+    SET_KERNEL_SEGMENTS
     push esp
     call syscall_handler
     add esp, 4
-    popad
-    iretd
+    RESTORE_SEGMENTS_AND_IRET
 
 global enter_ring3
 enter_ring3:
@@ -139,6 +160,11 @@ enter_ring3:
     mov ebx, [esp + 8]
     mov ecx, [esp + 12]
     cli
+    mov dx, 0x23
+    mov ds, dx
+    mov es, dx
+    mov fs, dx
+    mov gs, dx
     mov esp, ebx
     push dword 0x23
     push dword ebx
@@ -154,6 +180,11 @@ ring3_switch:
     mov ebx, [esp + 8]   ; user_esp
     
     cli
+    mov dx, 0x23
+    mov ds, dx
+    mov es, dx
+    mov fs, dx
+    mov gs, dx
     ; switch to user stack and build iret frame
     mov esp, ebx
     push dword 0x23      ; user SS

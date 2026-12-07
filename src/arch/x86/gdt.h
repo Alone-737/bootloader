@@ -56,5 +56,6 @@ struct tss_entry
 } __attribute__((packed));
 
 void gdt_init(void);
+void tss_set_stack(uint32_t esp0);
 
 #endif

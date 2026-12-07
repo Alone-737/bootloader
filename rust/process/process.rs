@@ -41,6 +41,7 @@ pub struct ProcInfo {
     pub slot: u32,
     pub esp: u32,
     pub entry: u32,
+    pub cr3: u32,
     pub ticks: u32,
     pub exit_status: i32,
 }
@@ -52,6 +53,7 @@ fn snapshot(slot: usize, p: &Process) -> ProcInfo {
         slot: slot as u32,
         esp: p.context.esp,
         entry: p.entry_point as u32,
+        cr3: p.cr3 as u32,
         ticks: p.cpu_ticks,
         exit_status: p.exit_status,
     }
@@ -114,6 +116,21 @@ pub extern "C" fn proc_current_state() -> u32 {
 extern "C" {
     pub(crate) fn timer_get_ticks() -> u32;
     pub(crate) fn kpanic_str(msg: *const u8) -> !;
+    pub(crate) fn tss_set_stack(esp0: u32);
+}
+
+#[inline]
+pub(crate) fn read_cr3() -> usize {
+    let cr3: usize;
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    }
+    cr3
+}
+
+#[inline]
+pub(crate) unsafe fn write_cr3(cr3: usize) {
+    core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
 }
 
 /// Fail hard with a message. `msg` must be NUL terminated.
@@ -221,6 +238,28 @@ fn make_frame(top: usize, entry: usize) -> usize {
     }
 }
 
+/// Build the frame `popad; iretd` expects for a Ring 3 task that has never run.
+/// Memory from low to high: pushad frame (edi..eax), eip, cs, eflags, user_esp, ss.
+fn make_user_frame(top: usize, entry: usize, user_sp: usize) -> usize {
+    unsafe {
+        let mut p = (top as *mut u32).sub(13);
+        *p = 0;                 // edi
+        p = p.add(1); *p = 0;   // esi
+        p = p.add(1); *p = 0;   // ebp
+        p = p.add(1); *p = top as u32; // esp
+        p = p.add(1); *p = 0;   // ebx
+        p = p.add(1); *p = 0;   // edx
+        p = p.add(1); *p = 0;   // ecx
+        p = p.add(1); *p = 0;   // eax
+        p = p.add(1); *p = entry as u32; // eip
+        p = p.add(1); *p = 0x1B; // user code segment (RPL 3)
+        p = p.add(1); *p = 0x202; // eflags, IF set, IOPL 0
+        p = p.add(1); *p = user_sp as u32; // user stack pointer
+        p = p.add(1); *p = 0x23; // user data/stack segment (RPL 3)
+        (top as *mut u32).sub(13) as usize
+    }
+}
+
 /// Clear a recycled stack before handing it to a new task, so no bytes of the
 /// previous task survive into the next one.
 fn reset_stack(slot: usize) {
@@ -230,14 +269,24 @@ fn reset_stack(slot: usize) {
     }
 }
 
-fn create_with_pid(entry: usize, pid: Pid) -> Option<(usize, Pid)> {
+fn create_with_pid(
+    entry: usize,
+    pid: Pid,
+    user_stack: usize,
+    cr3: usize,
+) -> Option<(usize, Pid)> {
     let slot = unsafe {
         let table = core::ptr::addr_of!(PROCESS_TABLE);
         (*table).iter().position(|p| p.is_none())?
     };
     reset_stack(slot);
     let top = stack_top(slot);
-    let sp = make_frame(top, entry);
+    let sp = if user_stack != 0 {
+        make_user_frame(top, entry, user_stack)
+    } else {
+        make_frame(top, entry)
+    };
+    let effective_cr3 = if cr3 != 0 { cr3 } else { read_cr3() };
 
     unsafe {
         PROCESS_TABLE[slot] = Some(Process {
@@ -250,9 +299,9 @@ fn create_with_pid(entry: usize, pid: Pid) -> Option<(usize, Pid)> {
                 ..Default::default()
             },
             kernel_stack: top,
-            user_stack: 0,
+            user_stack,
             entry_point: entry,
-            cr3: 0,
+            cr3: effective_cr3,
             wakeup_tick: 0,
             cpu_ticks: 0,
             exit_status: 0,
@@ -261,8 +310,8 @@ fn create_with_pid(entry: usize, pid: Pid) -> Option<(usize, Pid)> {
     Some((slot, pid))
 }
 
-fn create(entry: usize) -> Option<(usize, Pid)> {
-    create_with_pid(entry, alloc_pid())
+fn create(entry: usize, user_stack: usize, cr3: usize) -> Option<(usize, Pid)> {
+    create_with_pid(entry, alloc_pid(), user_stack, cr3)
 }
 
 fn idle() -> ! {
@@ -285,8 +334,8 @@ pub extern "C" fn proc_init_shell(shell_entry: usize) -> usize {
         SCHED_ACTIVE = false;
     }
 
-    let _ = create_with_pid(idle as *const () as usize, Pid(0));
-    let (shell_slot, _) = match create(shell_entry) {
+    let _ = create_with_pid(idle as *const () as usize, Pid(0), 0, 0);
+    let (shell_slot, _) = match create(shell_entry, 0, 0) {
         Some(v) => v,
         None => kpanic(b"proc_init_shell: no free slot\0"),
     };
@@ -295,6 +344,7 @@ pub extern "C" fn proc_init_shell(shell_entry: usize) -> usize {
         CURRENT = shell_slot;
         let p = PROCESS_TABLE[shell_slot].as_mut().unwrap();
         p.state = ProcessState::Running;
+        tss_set_stack(p.kernel_stack as u32);
         let sp = p.context.esp as usize;
         SCHED_ACTIVE = true;
         sp
@@ -304,7 +354,19 @@ pub extern "C" fn proc_init_shell(shell_entry: usize) -> usize {
 #[no_mangle]
 pub extern "C" fn proc_spawn(entry: usize) -> u32 {
     let _g = IrqGuard::new();
-    match create(entry) {
+    match create(entry, 0, 0) {
+        Some((_, pid)) => pid.0,
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn proc_spawn_user(entry: usize, user_stack: usize, cr3: usize) -> u32 {
+    if user_stack == 0 {
+        return 0;
+    }
+    let _g = IrqGuard::new();
+    match create(entry, user_stack, cr3) {
         Some((_, pid)) => pid.0,
         None => 0,
     }

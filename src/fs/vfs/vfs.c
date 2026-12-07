@@ -200,10 +200,14 @@ struct dentry *vfs_create(struct dentry *parent, const char *name)
 
 int vfs_delete(struct dentry *dent)
 {
-    if (!dent || dent == &root_dentry)
-        return -1;
+    if (!dent)
+        return VFS_ENOENT;
+    if (dent == &root_dentry)
+        return VFS_EBUSY;
     if (dent->children)
-        return -1;
+        return VFS_ENOTEMPTY;
+    if (dent->inode && dent->inode->ops)
+        return VFS_EROFS;
 
     struct dentry *prev = NULL;
     struct dentry *curr = dent->parent->children;
@@ -225,15 +229,23 @@ int vfs_delete(struct dentry *dent)
         kfree(dent->inode->data);
     kfree(dent->inode);
     kfree(dent);
-    return 0;
+    return VFS_OK;
 }
 
 int vfs_write(struct inode *inode, const char *data, uint32_t len)
 {
-    if (!inode || inode->type != INODE_FILE)
-        return -1;
-    if (inode->ops && inode->ops->write)
-        return inode->ops->write(inode, data, len);
+    if (!inode)
+        return VFS_EINVAL;
+    if (inode->type == INODE_DIR)
+        return VFS_EISDIR;
+    if (inode->type != INODE_FILE)
+        return VFS_EINVAL;
+    if (inode->ops)
+    {
+        if (inode->ops->write)
+            return inode->ops->write(inode, data, len);
+        return VFS_EROFS;
+    }
     if (len == 0)
     {
         if (inode->data)
@@ -242,10 +254,12 @@ int vfs_write(struct inode *inode, const char *data, uint32_t len)
         inode->size = 0;
         return 0;
     }
+    if (!data)
+        return VFS_EINVAL;
 
     char *new_data = (char *)kmalloc(len);
     if (!new_data)
-        return -1;
+        return VFS_ENOMEM;
 
     for (uint32_t i = 0; i < len; i++)
         new_data[i] = data[i];
@@ -258,29 +272,90 @@ int vfs_write(struct inode *inode, const char *data, uint32_t len)
     return (int)len;
 }
 
+int vfs_read_at(struct inode *inode, uint32_t offset, char *buf, uint32_t max_len)
+{
+    if (!inode)
+        return VFS_EINVAL;
+    if (inode->type == INODE_DIR)
+        return VFS_EISDIR;
+    if (inode->type != INODE_FILE)
+        return VFS_EINVAL;
+    if (max_len == 0)
+        return 0;
+    if (!buf)
+        return VFS_EINVAL;
+
+    if (inode->ops && inode->ops->read)
+    {
+        if (offset == 0)
+            return inode->ops->read(inode, buf, max_len);
+
+        if (offset > 65536 || max_len > 65536 - offset)
+            return 0;
+
+        uint32_t total = offset + max_len;
+        char *tmp = (char *)kmalloc(total);
+        if (!tmp)
+            return VFS_ENOMEM;
+
+        int n = inode->ops->read(inode, tmp, total);
+        if (n < 0)
+        {
+            kfree(tmp);
+            return n;
+        }
+        if ((uint32_t)n <= offset)
+        {
+            kfree(tmp);
+            return 0;
+        }
+        uint32_t avail = (uint32_t)n - offset;
+        uint32_t to_copy = avail < max_len ? avail : max_len;
+        for (uint32_t i = 0; i < to_copy; i++)
+            buf[i] = tmp[offset + i];
+        kfree(tmp);
+        return (int)to_copy;
+    }
+
+    if (offset >= inode->size || inode->size == 0)
+        return 0;
+    if (!inode->data)
+        return VFS_EIO;
+
+    uint32_t avail = inode->size - offset;
+    uint32_t to_copy = avail < max_len ? avail : max_len;
+    for (uint32_t i = 0; i < to_copy; i++)
+        buf[i] = inode->data[offset + i];
+    return (int)to_copy;
+}
+
 int vfs_read(struct inode *inode, char *buf, uint32_t max_len)
 {
-    if (!inode || inode->type != INODE_FILE || !buf)
-        return -1;
-    if (inode->ops && inode->ops->read)
-        return inode->ops->read(inode, buf, max_len);
-
-    uint32_t to_copy = inode->size < max_len ? inode->size : max_len;
-    for (uint32_t i = 0; i < to_copy; i++)
-        buf[i] = inode->data[i];
-    return (int)to_copy;
+    return vfs_read_at(inode, 0, buf, max_len);
 }
 
 int vfs_append(struct inode *inode, const char *data, uint32_t len)
 {
-    if (!inode || inode->type != INODE_FILE)
-        return -1;
+    if (!inode)
+        return VFS_EINVAL;
+    if (inode->type == INODE_DIR)
+        return VFS_EISDIR;
+    if (inode->type != INODE_FILE)
+        return VFS_EINVAL;
+    if (inode->ops)
+    {
+        if (inode->ops->write)
+            return inode->ops->write(inode, data, len);
+        return VFS_EROFS;
+    }
     if (len == 0)
         return 0;
+    if (!data)
+        return VFS_EINVAL;
 
     char *new_data = (char *)kmalloc(inode->size + len);
     if (!new_data)
-        return -1;
+        return VFS_ENOMEM;
 
     for (uint32_t i = 0; i < inode->size; i++)
         new_data[i] = inode->data[i];
@@ -293,6 +368,29 @@ int vfs_append(struct inode *inode, const char *data, uint32_t len)
     inode->data = new_data;
     inode->size += len;
     return (int)len;
+}
+
+const char *vfs_strerror(int err)
+{
+    switch (err)
+    {
+    case VFS_OK:           return "Success";
+    case VFS_ENOENT:       return "No such file or directory";
+    case VFS_EIO:          return "I/O error";
+    case VFS_EACCES:       return "Permission denied";
+    case VFS_EFAULT:       return "Bad address";
+    case VFS_EBUSY:        return "Device or resource busy";
+    case VFS_EEXIST:       return "File exists";
+    case VFS_ENOTDIR:      return "Not a directory";
+    case VFS_EISDIR:       return "Is a directory";
+    case VFS_EINVAL:       return "Invalid argument";
+    case VFS_ENOSPC:       return "No space left on device";
+    case VFS_EROFS:        return "Read-only file system";
+    case VFS_ENAMETOOLONG: return "File name too long";
+    case VFS_ENOTEMPTY:    return "Directory not empty";
+    case VFS_ENOMEM:       return "Out of memory";
+    default:               return "Unknown error";
+    }
 }
 
 int vfs_list(struct dentry *dir)
